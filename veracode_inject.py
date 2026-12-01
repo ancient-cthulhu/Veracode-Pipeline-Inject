@@ -38,7 +38,6 @@ except ImportError:  # pragma: no cover
 VERSION = "1.0.0"
 TOOL = "veracode-pipeline-inject"
 
-# Pinned actions. --pin-sha resolves the tags to commit SHAs at run time.
 ACTIONS = {
     "checkout": "actions/checkout@v6",
     "upload": "actions/upload-artifact@v7",
@@ -76,20 +75,20 @@ DEFAULTS = {
     "workflow": None,
     "build_job": None,
     "build_step": None,
-    "artifact_path": None,       # list of upload-artifact path lines
+    "artifact_path": None,
     "pr_gate_policy": "Veracode Recommended Very High",
     "branch_fail_on_severity": "",
     "runner": "ubuntu-latest",
-    "sast": "auto",              # auto | on | off
-    "pipeline": True,            # Pipeline Scan: branch pushes + PRs
-    "policy": True,              # Policy Scan: pushes to the default branch
-    "sca": "auto",               # auto | on | off
-    "iac": "on",                 # on | artifacts | off
-    "windows_runner": "windows-latest",  # SCA runner for Windows-only .NET/C++ repos; "off" disables
+    "sast": "auto",
+    "pipeline": True,
+    "policy": True,
+    "sca": "auto",
+    "iac": "on",
+    "windows_runner": "windows-latest",
     "sca_blocking": False,
     "iac_blocking": False,
     "retention_days": 3,
-    "strict": False,             # skip repos with tied workflow/build-job candidates instead of picking
+    "strict": False,
 }
 CONFIG_KEYS = set(DEFAULTS)
 
@@ -101,24 +100,15 @@ UPLOAD_STEP_NAME = "Upload build output for Veracode"
 BUILD_ARTIFACT = "veracode-build"
 TODO_PATH = "TODO-set-your-build-output-path"
 
-
 class ToolError(Exception):
     """User, config or detection error (exit 2 in local mode, repo skipped in bulk)."""
-
 
 class Skip(Exception):
     """Repo cannot be handled safely; reported, not fatal."""
 
-
-# --------------------------------------------------------------------------- #
-# YAML loading
-# --------------------------------------------------------------------------- #
-
 class _Loader(yaml.SafeLoader):
     pass
 
-
-# YAML 1.1 reads `on:` as a bool; keep only true/false as booleans.
 _Loader.yaml_implicit_resolvers = {
     k: [r for r in v if r[0] != "tag:yaml.org,2002:bool"]
     for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()
@@ -127,9 +117,7 @@ _Loader.add_implicit_resolver(
     "tag:yaml.org,2002:bool",
     re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
 
-
-MAX_YAML_NODES = 200_000  # expanded size; real workflows stay far below, alias bombs expand to billions
-
+MAX_YAML_NODES = 200_000
 
 def _yaml_children(n) -> list:
     if isinstance(n, yaml.SequenceNode):
@@ -138,10 +126,9 @@ def _yaml_children(n) -> list:
         return [x for kv in n.value for x in kv]
     return []
 
-
 def _check_alias_expansion(text: str) -> None:
     """Reject YAML whose aliases expand past MAX_YAML_NODES (a 600-byte file can expand to billions)."""
-    root = yaml.compose(text, Loader=_Loader)  # aliases stay shared nodes here, so this is cheap
+    root = yaml.compose(text, Loader=_Loader)
     size: dict[int, int] = {}
     stack = [(root, False)] if root is not None else []
     while stack:
@@ -158,16 +145,12 @@ def _check_alias_expansion(text: str) -> None:
             stack.append((n, True))
             stack.extend((c, False) for c in kids if id(c) not in size)
 
-
-# A YAML anchor (`&name` after a space, `[`, `{` or `,`); shell `&&`, `&>` and ` & ` don't match.
 _ANCHOR_RE = re.compile(r"(?:^|[\s\[{,])&[^\s&>\[\]{},]", re.M)
-
 
 def load_yaml(text: str):
     if _ANCHOR_RE.search(text):
         _check_alias_expansion(text)
     return yaml.load(text, Loader=_Loader)  # noqa: S506  # nosec B506 - _Loader is a SafeLoader subclass
-
 
 class _PosLoader(_Loader):
     """Composer for line positions: an alias becomes a placeholder at the alias, not its anchor's node."""
@@ -178,10 +161,8 @@ class _PosLoader(_Loader):
             return yaml.ScalarNode("tag:yaml.org,2002:str", f"*{ev.anchor}", ev.start_mark, ev.end_mark)
         return super().compose_node(parent, index)
 
-
 def compose_yaml(text: str):
     return yaml.compose(text, Loader=_PosLoader)
-
 
 def node_get(mapping, key):
     if not isinstance(mapping, yaml.MappingNode):
@@ -190,7 +171,6 @@ def node_get(mapping, key):
         if isinstance(k, yaml.ScalarNode) and k.value == key:
             return k, v
     return None, None
-
 
 def node_end_line(node) -> int:
     """Index of the first line after the node's content."""
@@ -202,7 +182,6 @@ def node_end_line(node) -> int:
     m = node.end_mark
     return m.line if m.column == 0 else m.line + 1
 
-
 def last_scalar(node):
     while True:
         if isinstance(node, yaml.MappingNode) and node.value and not node.flow_style:
@@ -211,7 +190,6 @@ def last_scalar(node):
             node = node.value[-1]
         else:
             return node
-
 
 def insertion_line(node, lines: list[str]) -> int:
     """Line index right after the node's content, before trailing blank lines."""
@@ -223,15 +201,9 @@ def insertion_line(node, lines: list[str]) -> int:
             end -= 1
     return end
 
-
-# --------------------------------------------------------------------------- #
-# Managed blocks
-# --------------------------------------------------------------------------- #
-
 def block_hash(body: list[str]) -> str:
     joined = "\n".join(line.rstrip() for line in body)
     return hashlib.sha256(joined.encode()).hexdigest()[:12]
-
 
 def strip_managed(text: str) -> tuple[str, int, int]:
     """Remove managed blocks. Returns (text, blocks removed, blocks edited by hand)."""
@@ -258,12 +230,10 @@ def strip_managed(text: str) -> tuple[str, int, int]:
         raise ToolError("Unterminated veracode-pipeline-inject block (END marker missing).")
     return "".join(out), removed, edited
 
-
 def _dedent(body: list[str]) -> list[str]:
     indents = [len(b) - len(b.lstrip(" ")) for b in body if b.strip()]
     cut = min(indents) if indents else 0
     return [b[cut:] if b.strip() else "" for b in body]
-
 
 def wrap_block(body: list[str], indent: int, eol: str) -> list[str]:
     pad = " " * indent
@@ -272,33 +242,20 @@ def wrap_block(body: list[str], indent: int, eol: str) -> list[str]:
     lines.append(f"{pad}{END_PREFIX} {block_hash(body)}{eol}")
     return lines
 
-
-# --------------------------------------------------------------------------- #
-# Repository detection: which scans make sense.
-# Rules adapted from Workflow-App-per-Lang-Override (standalone copy, keep in sync by hand).
-# --------------------------------------------------------------------------- #
-
 MIN_LANGUAGE_BYTES = 200
-# Veracode Static Analysis languages: https://docs.veracode.com/r/r_supported_table
-# Pipeline Scan supports a subset: https://docs.veracode.com/r/Pipeline_Scan_Supported_Languages
-# Language -> build family whose output the scan needs (https://docs.veracode.com/r/compilation_packaging).
 BUILD_LANGS = {
     "Java": "jvm", "Kotlin": "jvm", "Scala": "jvm", "Groovy": "jvm",
     "C#": "dotnet", "Visual Basic .NET": "dotnet", "ASP.NET": "dotnet",
     "C": "native", "C++": "native", "Swift": "apple", "Objective-C": "apple",
     "Dart": "flutter", "Ruby": "rails", "ColdFusion": "coldfusion",
 }
-# Scanned from a source archive.
 SOURCE_SAST = {"JavaScript", "TypeScript", "Vue", "JSX", "Python", "PHP", "Go", "Apex", "COBOL",
                "Perl", "PLSQL", "TSQL", "Classic ASP", "Visual Basic 6.0", "RPG"}
 SAST_LANGUAGES = set(BUILD_LANGS) | SOURCE_SAST
 COMPILED_LANGS = set(BUILD_LANGS)
 SOURCE_LANGS = SOURCE_SAST
-# Static Analysis only (not in the Pipeline Scan list).
 POLICY_ONLY = {"Dart", "Perl", "PLSQL", "TSQL", "Classic ASP", "Visual Basic 6.0", "RPG"}
-# Source languages strong enough to add a source archive next to binaries (rarely build tooling).
 STANDALONE_SOURCE = {"Apex", "COBOL", "PLSQL", "TSQL", "Classic ASP", "Visual Basic 6.0", "RPG"}
-# Languages found but never scanned, with the reason shown in the plan.
 SAST_TIERS = [
     ("not supported by Veracode SAST", {"F#", "Svelte", "CoffeeScript", "VBA", "Rust", "Elixir"}),
 ]
@@ -334,12 +291,9 @@ CODE_EXTENSIONS = {
 APEX_EXTENSIONS = (".cls", ".trigger", ".tgr", ".page", ".component", ".cmp", ".evt", ".vfp")
 VB6_EXTENSIONS = (".bas", ".frm", ".ctl", ".vbp", ".vbg")
 PLSQL_EXTENSIONS = (".pkb", ".pks", ".pck", ".pls", ".prc", ".fnc", ".tpb", ".tps")
-PLSQL_PACKAGES = (".pkb", ".pks", ".pck")  # unambiguous; .pls/.prc/.fnc are also playlists etc.
-# Classic ASP gets its own upload (not with DLL/EXE or other languages).
+PLSQL_PACKAGES = (".pkb", ".pks", ".pck")
 ASP_GLOBS = ["**/*.asp", "**/*.asa"]
-# Go: one module per upload, packaged separately (https://docs.veracode.com/r/compilation_go).
 GO_GLOBS = ["**/*.go", "**/go.mod", "**/go.sum"]
-# Agent-based SCA support: https://docs.veracode.com/r/Agent_Based_Scans (Supported languages).
 SCA_LANGUAGES = {"C#", "F#", "Visual Basic .NET", "ASP.NET", "Go", "Java", "Groovy", "JavaScript",
                  "TypeScript", "Vue", "JSX", "Svelte", "Kotlin", "PHP", "Python", "Scala", "Ruby",
                  "Swift", "Objective-C", "C", "C++"}
@@ -359,8 +313,6 @@ SCA_MANIFEST_NAMES = {
     "conanfile.py", "vcpkg.json", "bun.lockb", "bun.lock",
 }
 SCA_MANIFEST_SUFFIXES = (".csproj", ".fsproj", ".vbproj", ".sln", ".slnx", ".nuspec", ".jar", ".dll", ".sbt")
-# Present but never resolvable on their own (the agent fails with "no build system found").
-# Podfile alone needs `pod install`, which Linux runners don't have; Podfile.lock is enough.
 SCA_SUPPORTING_NAMES = {"global.json", "directory.build.props", "directory.packages.props", "gradlew",
                         "mvnw", "libs.versions.toml", "setup.cfg", "pnpm-workspace.yaml", "go.work.sum",
                         "podfile"}
@@ -387,13 +339,10 @@ SCA_ECOSYSTEMS = [
     ("ruby", {"Ruby"}, {"gemfile", "gemfile.lock"}, ()),
     ("cocoapods", {"Swift", "Objective-C"}, {"podfile", "podfile.lock"}, ()),
 ]
-# C/C++: the agent builds with Make on Linux. The makefile needs a compiler string and a clean target.
-# https://docs.veracode.com/r/Find_vulnerabilities_in_Cplus
-SCA_MAKEFILES = ("gnumakefile", "makefile")  # the agent's lookup order
+SCA_MAKEFILES = ("gnumakefile", "makefile")
 MAKE_COMPILER_RE = re.compile(r"gcc|g\+\+|clang|cmake", re.I)
 MAKE_CLEAN_RE = re.compile(r"^clean\s*:", re.M)
-MAKE_APPLE_RE = re.compile(r"\b(?:xcodebuild|xcrun|notarytool)\b")  # macOS-only build; the agent's make runs on Linux
-# Manifests that show a first-party source-language project (not vendored static JS).
+MAKE_APPLE_RE = re.compile(r"\b(?:xcodebuild|xcrun|notarytool)\b")
 SOURCE_PROJECT_NAMES = {"package.json", "requirements.txt", "pyproject.toml", "setup.py", "pipfile",
                         "go.mod", "composer.json"}
 IAC_FILE_NAMES = {
@@ -419,7 +368,6 @@ WINDOWS_WEAK_SUFFIXES = (".xaml", ".vbproj", ".fsproj")
 WINDOWS_PROJECT_MARKERS = ("<targetframeworkversion>", "toolsversion=",
                            "schemas.microsoft.com/developer/msbuild/2003", "<usewpf>true",
                            "<usewindowsforms>true")
-# net4x and *-windows TFMs inside <TargetFramework(s)>; MAUI IsOSPlatform conditions don't count.
 WINDOWS_TFM_RE = re.compile(r"<targetframeworks?(?:\s(?![^>]*isosplatform)[^>]*)?>"
                             r"[^<]*(?:-windows|\bnet(?:11|20|35|4\d{1,2})\b(?!\.))")
 WINDOWS_CORROBORATION = {"C#", "F#", "Visual Basic .NET", "ASP.NET", "C", "C++"}
@@ -441,8 +389,8 @@ TOOLING_BASENAMES = {
     "gruntfile.js", ".eslintrc.js", ".eslintrc.cjs", "build.gradle.kts", "settings.gradle.kts",
 } | {f"{s}{e}" for s in _TOOLING_STEMS for e in (".js", ".cjs", ".mjs", ".ts", ".mts", ".cts")}
 FRAMEWORK_PLATFORM_DIRS = {
-    "pubspec.yaml": ("android", "ios", "linux", "macos", "windows", "web"),       # Flutter
-    "metro.config.js": ("android", "ios"), "metro.config.cjs": ("android", "ios"),  # React Native
+    "pubspec.yaml": ("android", "ios", "linux", "macos", "windows", "web"),
+    "metro.config.js": ("android", "ios"), "metro.config.cjs": ("android", "ios"),
     "capacitor.config.json": ("android", "ios"), "capacitor.config.ts": ("android", "ios"),
     "ionic.config.json": ("android", "ios", "platforms"),
 }
@@ -451,7 +399,6 @@ APPLE_CORROBORATION = ({"podfile", "podfile.lock", "info.plist", "cartfile", "pa
 SALESFORCE_CORROBORATION = ({"sfdx-project.json"}, {"force-app", "classes", "triggers", "aura", "lwc"})
 DEEP_DOTNET_FILES = 5
 
-
 @dataclass
 class Detection:
     languages: set = field(default_factory=set)
@@ -459,12 +406,12 @@ class Detection:
     sast_reason: str = ""
     sca: bool = False
     sca_reason: str = ""
-    sca_make: str = ""        # makefile the agent builds (C/C++), if any
+    sca_make: str = ""
     iac_artifacts: list = field(default_factory=list)
-    windows: str | None = None     # evidence for a Windows SCA runner
+    windows: str | None = None
     runner_reason: str = ""
     source_projects: list = field(default_factory=list)
-    go_modules: list = field(default_factory=list)   # dirs holding go.mod ("" = repo root)
+    go_modules: list = field(default_factory=list)
     truncated: bool = False
 
     @property
@@ -490,7 +437,6 @@ class Detection:
             return False, "no IaC/container files (iac: artifacts)"
         return True, "no IaC files, kept on for secret scanning"
 
-
 def _framework_dirs(lower_paths: list[str]) -> tuple[str, ...]:
     out = set()
     for lp in lower_paths:
@@ -501,7 +447,6 @@ def _framework_dirs(lower_paths: list[str]) -> tuple[str, ...]:
             out.update(prefix + d + "/" for d in dirs)
     return tuple(sorted(out))
 
-
 def _scannable(lp: str, classification: bool = False, fw: tuple = ()) -> bool:
     if lp.endswith(GENERATED_SUFFIXES) or (fw and lp.startswith(fw)):
         return False
@@ -510,11 +455,9 @@ def _scannable(lp: str, classification: bool = False, fw: tuple = ()) -> bool:
             return False
     return True
 
-
 def _ext_language(base: str) -> str | None:
     dot = base.rfind(".")
     return CODE_EXTENSIONS.get(base[dot:]) if dot >= 0 else None
-
 
 def detect(paths: list[str], linguist: dict | None = None, truncated: bool = False,
            sizes: dict | None = None, read_project=None, deep_dotnet: bool = False) -> Detection:
@@ -526,7 +469,6 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
     lower = [lp for _, lp in items]
     fw = _framework_dirs(lower)
 
-    # Languages: Linguist bytes (minus tooling/scaffolding files) + extension scan.
     folded: dict[str, int] = {}
     for lang, b in (linguist or {}).items():
         canon = LANGUAGE_ALIASES.get(lang, lang)
@@ -590,11 +532,9 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
     small = {l: b for l, b in small.items() if l not in langs and l in SAST_LANGUAGES}
     det.languages = langs
 
-    # SAST.
     sast = langs & SAST_LANGUAGES
     evidence = {lp.rsplit("/", 1)[-1] for lp in lower if not (fw and lp.startswith(fw))}
     no_build = set()
-    # Veracode scans these only in specific project shapes; anything else is named, not scanned.
     shape: dict[str, str] = {}
     if not truncated:
         for lang, (names, suffixes) in SAST_BUILD_EVIDENCE.items():
@@ -639,7 +579,6 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
     if dropped:
         det.sast_reason += f"; ignored {', '.join(sorted(dropped))} (tooling/scaffolding files only)"
 
-    # SCA: an enabling manifest from a supported ecosystem.
     enabling, other, ecos = set(), set(), set()
     for p, lp, base in entries:
         name = p.replace("\\", "/").rsplit("/", 1)[-1]
@@ -691,7 +630,6 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
         if make_reason:
             det.sca_reason += f"; {make_reason}"
 
-    # IaC artifacts (IaC/Secrets runs everywhere unless iac: artifacts/off).
     arts = set()
     for p, lp, base in entries:
         if base in IAC_FILE_NAMES or base.endswith(IAC_FILE_SUFFIXES) or base.startswith(IAC_NAME_PREFIXES):
@@ -703,7 +641,6 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
         arts.update(f"{l} (language)" for l in langs & IAC_LANGUAGES)
     det.iac_artifacts = sorted(arts)
 
-    # Windows runner for the SCA job (the agent builds the project).
     strong, weak, projects = set(), set(), []
     for p, lp, base in entries:
         if base in WINDOWS_FILE_NAMES or base.endswith(WINDOWS_FILE_SUFFIXES):
@@ -734,7 +671,6 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
         det.runner_reason = "portable build; Linux"
     return det
 
-
 def walk_local(root: Path) -> tuple[list[str], dict]:
     paths, sizes = [], {}
     for dirpath, dirnames, filenames in os.walk(root):
@@ -748,11 +684,6 @@ def walk_local(root: Path) -> tuple[list[str], dict]:
             except OSError:
                 sizes[p] = None
     return paths, sizes
-
-
-# --------------------------------------------------------------------------- #
-# Workflow analysis
-# --------------------------------------------------------------------------- #
 
 BINARY_TOOLS = [
     ("maven", re.compile(r"(?:^|[\s/])mvnw?(?:\.cmd)?\b[^\n]*?\b(?:package|install|verify|deploy)\b")),
@@ -799,7 +730,6 @@ TOOL_LABEL = {"maven": "Maven", "gradle": "Gradle", "sbt": "sbt", "ant": "Ant", 
 TOOL_FAMILY = {"maven": "jvm", "gradle": "jvm", "sbt": "jvm", "ant": "jvm", "grails": "jvm",
                "dotnet": "dotnet", "dotnet-publish": "dotnet", "native": "native", "xcode": "apple",
                "flutter": "flutter", "rails": "rails"}
-# What each build family needs, for TODOs.
 FAMILY_HINT = {
     "jvm": ("a Maven, Gradle, sbt, Ant or Grails build (JAR/WAR/EAR, compiled with debug info)", "java"),
     "dotnet": ("dotnet build/publish or msbuild, with .pdb files", "dotnet"),
@@ -826,7 +756,6 @@ NOT_CI_WF = re.compile(
 NON_LINUX_RE = re.compile(r"macos|windows|win\d|\bwin\b|mingw|msvc|bsd|solaris|haiku|hurd|illumos|android|ios\b|apple", re.I)
 LINUX_RE = re.compile(r"ubuntu|linux|debian|alpine", re.I)
 
-
 @dataclass
 class BuildMatch:
     job: str
@@ -834,7 +763,6 @@ class BuildMatch:
     tool: str
     label: str
     paths: list
-
 
 @dataclass
 class Workflow:
@@ -862,7 +790,6 @@ class Workflow:
         steps = self.jobs.get(job_id, {}).get("steps") if isinstance(self.jobs.get(job_id), dict) else None
         return steps if isinstance(steps, list) else []
 
-
 def parse_workflow(path: str, text: str) -> Workflow:
     try:
         data = load_yaml(text)
@@ -873,12 +800,10 @@ def parse_workflow(path: str, text: str) -> Workflow:
         raise ToolError(f"{path}: no jobs mapping")
     return Workflow(path, text, data, root)
 
-
 def step_label(step: dict, index: int) -> str:
     if not isinstance(step, dict):
         return f"step {index + 1}"
     return str(step.get("name") or step.get("id") or step.get("uses") or f"step {index + 1}")
-
 
 def step_text(step: dict) -> str:
     if not isinstance(step, dict):
@@ -890,13 +815,11 @@ def step_text(step: dict) -> str:
         parts.append(f"gradle {with_['arguments']}")
     return "\n".join(parts)
 
-
 def publish_output(cmd: str) -> str | None:
     m = re.search(r"\bdotnet\s+publish\b[^\n]*?(?:-o|--output)[\s=]+(\"?)([^\s\"]+)\1", cmd)
     if m and "${{" not in m.group(2) and "$" not in m.group(2):
         return m.group(2).rstrip("/")
     return None
-
 
 def find_builds(wf: Workflow) -> list[BuildMatch]:
     found = []
@@ -921,12 +844,10 @@ def find_builds(wf: Workflow) -> list[BuildMatch]:
                     break
     return found
 
-
 def _working_dir(job: dict) -> str | None:
     d = job.get("defaults")
     wd = d.get("run", {}).get("working-directory") if isinstance(d, dict) and isinstance(d.get("run"), dict) else None
     return wd if isinstance(wd, str) and "$" not in wd else None
-
 
 def anchor_jobs(wf: Workflow) -> list[str]:
     out = []
@@ -936,7 +857,6 @@ def anchor_jobs(wf: Workflow) -> list[str]:
         if any(ANCHOR_RE.search(step_text(s)) for s in wf.steps(job_id)):
             out.append(job_id)
     return out
-
 
 def _os_rank(job) -> int:
     """0 Linux, 1 unknown, 2 only macOS/Windows/other."""
@@ -949,7 +869,6 @@ def _os_rank(job) -> int:
         return 0
     return 2 if NON_LINUX_RE.search(text) else 1
 
-
 def _job_key(wf: Workflow, j: str) -> tuple:
     job = wf.jobs.get(j, {})
     name = f"{j} {job.get('name', '')}" if isinstance(job, dict) else j
@@ -957,12 +876,10 @@ def _job_key(wf: Workflow, j: str) -> tuple:
     return (pref, 1 if isinstance(job, dict) and "if" in job else 0, _os_rank(job),
             1 if re.search(r"release|publish|deploy|nightly", name, re.I) else 0)
 
-
 def _rank_jobs(wf: Workflow, job_ids: list[str]) -> list[str]:
     """Best-ranked job ids (ties share the top key), in file order."""
     ranked = sorted(job_ids, key=lambda j: _job_key(wf, j))
     return [j for j in ranked if _job_key(wf, j) == _job_key(wf, ranked[0])] if ranked else []
-
 
 def choose_build(wf: Workflow, cfg: dict, families: set | None = None) -> tuple[BuildMatch | None, list[str]]:
     """Return (build, other equally ranked job ids). The first job in file order wins ties.
@@ -998,7 +915,6 @@ def choose_build(wf: Workflow, cfg: dict, families: set | None = None) -> tuple[
     job_matches = [m for m in matches if m.job == best[0]]
     return job_matches[-1], best[1:]
 
-
 def existing_upload(wf: Workflow, build: BuildMatch) -> tuple[str, bool] | None:
     """Reuse an upload-artifact step that follows the build step: (name or pattern, is_pattern)."""
     for step in wf.steps(build.job)[build.step + 1:]:
@@ -1016,28 +932,23 @@ def existing_upload(wf: Workflow, build: BuildMatch) -> tuple[str, bool] | None:
         return name, False
     return None
 
-
-# --------------------------------------------------------------------------- #
-# Planning
-# --------------------------------------------------------------------------- #
-
 @dataclass
 class Plan:
     workflow: str
-    sast_mode: str = "off"          # off | binary | source | binary+source
+    sast_mode: str = "off"
     build: BuildMatch | None = None
     needs: str | None = None
     upload_paths: list = field(default_factory=list)
     reuse: tuple | None = None
     sca: bool = False
     iac: bool = False
-    sca_runner: str | None = None   # set when the SCA job needs another runner (Windows)
+    sca_runner: str | None = None
     reasons: dict = field(default_factory=dict)
     sast_scans: list = field(default_factory=list)
-    source_zip: bool = False         # zip the repo source (git archive)
+    source_zip: bool = False
     source_excludes: list = field(default_factory=list)
-    go_modules: list = field(default_factory=list)   # Go module dirs to package (one; "" = root)
-    go_skip: list = field(default_factory=list)      # other module dirs, removed from that package
+    go_modules: list = field(default_factory=list)
+    go_skip: list = field(default_factory=list)
     todos: list = field(default_factory=list)
     notes: list = field(default_factory=list)
 
@@ -1053,11 +964,9 @@ class Plan:
         sca = ("on" + (f" ({self.sca_runner})" if self.sca_runner else "")) if self.sca else "off"
         return {"sast": sast, "sca": sca, "iac": "on" if self.iac else "off"}
 
-
 def _gh_glob(name: str, pattern: str) -> bool:
     rx = re.escape(pattern).replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", ".")
     return re.fullmatch(rx, name) is not None
-
 
 def push_runs_on(wf: Workflow, branch: str) -> bool:
     """True when a push to `branch` triggers the workflow."""
@@ -1083,7 +992,6 @@ def push_runs_on(wf: Workflow, branch: str) -> bool:
     if "branches-ignore" in push:
         return not any(_gh_glob(branch, str(p)) for p in push.get("branches-ignore") or [])
     return "tags" not in push and "tags-ignore" not in push
-
 
 def scan_decisions(det: Detection, cfg: dict) -> dict:
     """Per-scan on/off with the reason, before looking at any workflow."""
@@ -1113,7 +1021,6 @@ def scan_decisions(det: Detection, cfg: dict) -> dict:
         out["runner"] = (None, det.runner_reason)
     return out
 
-
 def _build_todos(wf: Workflow, build: BuildMatch, plan: Plan) -> None:
     """Packaging requirements the build step itself must meet."""
     steps = wf.steps(build.job)
@@ -1129,7 +1036,6 @@ def _build_todos(wf: Workflow, build: BuildMatch, plan: Plan) -> None:
                           f"DEBUG_INFORMATION_FORMAT=dwarf-with-dsym) in job `{build.job}` ({DOCS['apple']})")
     elif build.tool == "rails":
         plan.notes.append("Veracode RubyGem: config.cache_classes and config.eager_load must be false")
-
 
 def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
     wf = parse_workflow(wf.path, strip_managed(wf.text)[0])
@@ -1182,7 +1088,6 @@ def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
     if build and (want_compiled or cfg.get("build_job")):
         plan.build = build
         plan.needs = build.job
-        # Binaries cover the compiled code; add source only for a real JS/Python/... project.
         extra_source = det.source_projects or (scanned & STANDALONE_SOURCE)
         plan.sast_mode = "binary+source" if want_source and extra_source else "binary"
         covered = TOOL_FAMILY.get(build.tool)
@@ -1234,7 +1139,6 @@ def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
         plan.source_excludes = (ASP_GLOBS if asp_alone else []) + (GO_GLOBS if plan.go_modules else [])
         plan.source_zip = bool(src - {"Go"}) or not plan.go_modules
 
-    # What this scan actually covers decides Pipeline Scan vs Policy Scan only.
     included = set()
     if plan.sast_mode.startswith("binary") and plan.build:
         fam = TOOL_FAMILY.get(plan.build.tool)
@@ -1263,11 +1167,6 @@ def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
         plan.notes.append(f"Build job `{plan.build.job}` uses a matrix; matching output file names are scanned once")
     return plan
 
-
-# --------------------------------------------------------------------------- #
-# Rendering
-# --------------------------------------------------------------------------- #
-
 PREPARE_SCRIPT = r'''import io, json, os, pathlib, re, shutil, subprocess, tarfile, zipfile
 DOCS = "https://docs.veracode.com/r/"
 build, out = pathlib.Path("veracode-build"), pathlib.Path("veracode-units")
@@ -1276,7 +1175,7 @@ def warn(msg, page="compilation_packaging"):
     print(f"::warning title=Veracode packaging::{msg} See {DOCS}{page}")
 files = sorted(p for p in build.rglob("*") if p.is_file()) if build.is_dir() else []
 JAVA = (".jar", ".war", ".ear", ".apk", ".aab", ".ipa")
-ARCHIVES = (".zip",)  # prebuilt packages, e.g. the Veracode RubyGem output
+ARCHIVES = (".zip",)
 NATIVE = (".dll", ".exe", ".pdb", ".so", ".dylib")
 PRE = (".i", ".ii")
 SKIP = ("-sources.jar", "-javadoc.jar", "-tests.jar", "-plain.jar", "-sans-externalized.jar")
@@ -1296,7 +1195,6 @@ def zip_tree(dest, members, root, prefix=""):
         for p in members:
             z.write(p, str(pathlib.PurePosixPath(prefix, p.relative_to(root).as_posix())) if prefix else p.relative_to(root))
     units.append(dest.name)
-# Apple: each .xcarchive folder becomes one zip with the folder at its root.
 xcarchives, rest = {}, []
 for p in files:
     parts = p.relative_to(build).parts
@@ -1314,7 +1212,6 @@ for p in files:
     n = p.name.lower()
     if (n.endswith(JAVA) and not n.endswith(SKIP)) or n.endswith(ARCHIVES):
         add(p)
-# C/C++ preprocessed source: .i/.ii files plus veracode.json, directories kept.
 pre = [p for p in files if p.suffix.lower() in PRE or p.name.lower() == "veracode.json"]
 if any(p.suffix.lower() in PRE for p in pre):
     zip_tree(dest_for("veracode-cpp-preprocessed.zip"), pre, build)
@@ -1346,7 +1243,6 @@ if os.environ.get("SOURCE_ZIP") == "true":
         js = [n for n in names if n.endswith(".js")]
         if js and all(n.endswith(".min.js") for n in js):
             warn("Only minified JavaScript found. Scan the unminified source.", "compilation_jscript")
-# Go: one zip per module, go.mod at the top of the module folder, dependencies vendored.
 modules = json.loads(os.environ.get("GO_MODULES") or "[]")
 others = modules + json.loads(os.environ.get("GO_SKIP") or "[]")
 for d in modules:
@@ -1361,7 +1257,7 @@ for d in modules:
             t.extractall(stage, filter="data")
         except TypeError:
             t.extractall(stage)
-    for other in others:  # one module per upload: drop nested modules
+    for other in others:
         if other != d and (not d or other.startswith(d + "/")):
             shutil.rmtree(stage / (other[len(d) + 1:] if d else other), ignore_errors=True)
     gomod = (stage / "go.mod").read_text(errors="replace") if (stage / "go.mod").exists() else ""
@@ -1400,7 +1296,6 @@ with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
     fh.write(f"units={json.dumps(units)}\n")'''
 
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false"
-# Event conditions. PRs count only when they target the default branch (except the Pipeline Scan gate).
 ON_BRANCH_PUSH = "(github.event_name == 'push' && github.ref_name != github.event.repository.default_branch)"
 ON_DEFAULT_PUSH = "(github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)"
 ON_PR_TO_DEFAULT = "(github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch)"
@@ -1415,22 +1310,18 @@ SCAN_LABELS = {
     "policy": "Policy Scan on pushes to the default branch",
 }
 
-
 def selected_scans(cfg: dict) -> list[str]:
     return [s for s in SAST_SCANS if cfg.get(s)]
-
 
 def _q(value: str) -> str:
     """Single-quoted string for a GitHub expression."""
     return "'" + value.replace("'", "''") + "'"
-
 
 def _yq(value: str) -> str:
     """YAML scalar, quoted when needed."""
     if re.fullmatch(r"[A-Za-z0-9_./@*!-]+", value) and not value.startswith(("*", "!", "-", "@")):
         return value
     return "'" + value.replace("'", "''") + "'"
-
 
 def _if_block(conds: list[str], guard: str | None = None) -> list[str]:
     """Folded `if:` from OR-ed conditions, optionally AND-ed with a guard."""
@@ -1445,15 +1336,12 @@ def _if_block(conds: list[str], guard: str | None = None) -> list[str]:
         lines.append(f"    {conds[-1]})")
     return lines
 
-
 def _download_units(actions: dict) -> list[str]:
     return ["    - name: Download scan units", f"      uses: {actions['download']}", "      with:",
             "        name: veracode-scan-units", "        path: veracode-units"]
 
-
 def _creds() -> list[str]:
     return ["        vid: ${{ secrets.VERACODE_API_ID }}", "        vkey: ${{ secrets.VERACODE_API_KEY }}"]
-
 
 def render_upload_step(plan: Plan, cfg: dict, actions: dict) -> list[str]:
     lines = [
@@ -1466,7 +1354,6 @@ def render_upload_step(plan: Plan, cfg: dict, actions: dict) -> list[str]:
     lines += [f"      {p}" for p in plan.upload_paths]
     lines += ["    if-no-files-found: warn", f"    retention-days: {int(cfg['retention_days'])}"]
     return lines
-
 
 def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
     runner = _yq(str(cfg["runner"]))
@@ -1570,14 +1457,8 @@ def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
                 "        format: table", f"        fail_build: {'true' if cfg['iac_blocking'] else 'false'}"]
     return out
 
-
-# --------------------------------------------------------------------------- #
-# Injection
-# --------------------------------------------------------------------------- #
-
 def _eol(text: str) -> str:
     return "\r\n" if "\r\n" in text else "\n"
-
 
 def inject(text: str, plan: Plan, cfg: dict, actions: dict, force: bool = False) -> str:
     base, _, edited = strip_managed(text)
@@ -1599,7 +1480,6 @@ def inject(text: str, plan: Plan, cfg: dict, actions: dict, force: bool = False)
     inserts: list[tuple[int, int, list[str]]] = []
     body = render_jobs(plan, cfg, actions)
     if body:
-        # Same line as the upload step: jobs go after it (applied first, bottom-up).
         inserts.append((insertion_line(jobs_node, lines), 1, wrap_block(body, job_indent, eol)))
 
     if plan.build and plan.upload_paths and plan.sast_mode.startswith("binary"):
@@ -1625,11 +1505,10 @@ def inject(text: str, plan: Plan, cfg: dict, actions: dict, force: bool = False)
     verify_additions(base, new, plan)
     return new
 
-
 def verify_additions(base: str, new: str, plan: Plan) -> None:
     """The client's jobs must be unchanged except for the one added upload step."""
     if not base.endswith(("\n", "\r")):
-        base += _eol(base)  # the only other change allowed: a final newline
+        base += _eol(base)
     try:
         before, after = load_yaml(base), load_yaml(new)
     except yaml.YAMLError as exc:  # pragma: no cover - defensive
@@ -1646,28 +1525,20 @@ def verify_additions(base: str, new: str, plan: Plan) -> None:
             {k: v for k, v in before.items() if k != "jobs"}:
         raise ToolError("internal error: injection changed the client's workflow")
 
-
 def remove(text: str, force: bool = False) -> str:
     new, removed, edited = strip_managed(text)
     if edited and not force:
         raise Skip("a managed block was edited by hand; re-run with --force to remove it anyway")
     return new
 
-
 def unified_diff(old: str, new: str, path: str) -> str:
     return "".join(difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                         f"a/{path}", f"b/{path}"))
-
 
 def has_other_veracode(wf: Workflow) -> bool:
     base, _, _ = strip_managed(wf.text)
     return bool(re.search(r"uses:\s*['\"]?veracode/|pipeline-scan\.jar|VeracodeJavaAPI|srcclr|"
                           r"sca-downloads\.veracode\.com|veracode-cli", base, re.I))
-
-
-# --------------------------------------------------------------------------- #
-# Config
-# --------------------------------------------------------------------------- #
 
 def load_config(path: str | None) -> tuple[dict, list[tuple[str, dict]]]:
     if not path:
@@ -1691,7 +1562,6 @@ def load_config(path: str | None) -> tuple[dict, list[tuple[str, dict]]]:
         overrides.append((str(pattern), values))
     return defaults, overrides
 
-
 def _check_keys(values: dict, where: str) -> None:
     unknown = set(values) - CONFIG_KEYS
     if unknown:
@@ -1709,7 +1579,6 @@ def _check_keys(values: dict, where: str) -> None:
             if values[key] not in allowed:
                 raise ToolError(f"{where}.{key} must be one of {', '.join(sorted(allowed))}")
 
-
 def effective_config(base: dict, overrides: list, cli: dict, repo: str | None) -> dict:
     cfg = dict(DEFAULTS)
     cfg.update(base)
@@ -1719,26 +1588,18 @@ def effective_config(base: dict, overrides: list, cli: dict, repo: str | None) -
     cfg.update({k: v for k, v in cli.items() if v is not None})
     return cfg
 
-
-# --------------------------------------------------------------------------- #
-# GitHub API
-# --------------------------------------------------------------------------- #
-
 class GitHubError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(f"HTTP {status}: {message}")
         self.status = status
 
-
 PUBLIC_API = "https://api.github.com"
-
 
 def graphql_url(api: str) -> str:
     """github.com: <api>/graphql. GHES: https://host/api/v3 -> https://host/api/graphql."""
     if os.environ.get("GITHUB_GRAPHQL_URL"):
         return os.environ["GITHUB_GRAPHQL_URL"].rstrip("/")
     return api[:-len("/v3")] + "/graphql" if api.endswith("/api/v3") else api + "/graphql"
-
 
 def run_token_command(cmd: str) -> str:
     """Run the operator's token command (no shell) and return the token it prints. Output is never logged."""
@@ -1754,7 +1615,6 @@ def run_token_command(cmd: str) -> str:
         raise ToolError(f"--token-command exited {res.returncode} without printing a single token")
     return token
 
-
 class _NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
     """Follow redirects, but never send the token to another host or over plain HTTP."""
 
@@ -1765,9 +1625,7 @@ class _NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
             new.remove_header("Authorization")
         return new
 
-
 _OPENER = urllib.request.build_opener(_NoCredentialRedirect)
-
 
 class GitHub:
     """Serial REST + GraphQL client for org-wide runs.
@@ -1782,11 +1640,11 @@ class GitHub:
     server time per minute.
     """
 
-    LOW_WATER = 25            # pause when fewer calls than this remain
-    MAX_RATE_WAITS = 12       # per request
-    MAX_TRANSIENT = 3         # 5xx / network retries per request
-    MAX_SINGLE_WAIT = 3700    # seconds
-    WRITE_INTERVAL = 1.0      # seconds between writes
+    LOW_WATER = 25
+    MAX_RATE_WAITS = 12
+    MAX_TRANSIENT = 3
+    MAX_SINGLE_WAIT = 3700
+    WRITE_INTERVAL = 1.0
     WRITES_PER_MINUTE = 80
     WRITES_PER_HOUR = 500
     TIMEOUT = 60
@@ -1804,7 +1662,7 @@ class GitHub:
         self.token_command, self.debug = token_command, debug
         self.writes_per_hour = writes_per_hour or self.WRITES_PER_HOUR
         self.last_headers: dict = {}
-        self.budget: dict[str, tuple[int, float, int]] = {}   # resource -> (remaining, local reset, limit)
+        self.budget: dict[str, tuple[int, float, int]] = {}
         self.stats = dict.fromkeys(("rest", "graphql", "writes", "retries", "rate_waits", "token_refreshes"), 0)
         self.waited = 0.0
         self._writes: deque = deque()
@@ -1814,8 +1672,6 @@ class GitHub:
     @property
     def calls(self) -> int:
         return self.stats["rest"] + self.stats["graphql"]
-
-    # -- waiting -------------------------------------------------------------
 
     def _sleep(self, seconds: float, why: str) -> None:
         seconds = max(0.0, min(seconds, self.MAX_SINGLE_WAIT))
@@ -1888,8 +1744,6 @@ class GitHub:
         base = min(60 * 2 ** (attempt - 1), 900)
         return base + random.uniform(0, base / 10)
 
-    # -- requests ------------------------------------------------------------
-
     def _open(self, method: str, url: str, data: bytes | None):
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                    "User-Agent": f"{TOOL}/{VERSION}"}
@@ -1958,7 +1812,7 @@ class GitHub:
                 self.stats["rate_waits"] += 1
                 kind = "secondary rate limit" if h.get("x-ratelimit-remaining") != "0" else "rate limit"
                 self._sleep(self._rate_wait(h, limited), f"GitHub {kind} ({status})")
-                self.budget.pop(resource, None)  # already waited for this reset
+                self.budget.pop(resource, None)
                 continue
             if status == 401 and self.token_command and not refreshed:
                 refreshed = True
@@ -2019,7 +1873,6 @@ class GitHub:
                 continue
             if errors:
                 if not any(e.get("path") or e.get("type") == "RATE_LIMITED" for e in errors):
-                    # Query rejected as a whole (e.g. an older GHES schema): REST from now on.
                     self.graphql_enabled = False
                     print("   ... GraphQL query rejected; using REST only", file=sys.stderr)
                 return None
@@ -2033,7 +1886,6 @@ class GitHub:
             self._login = data.get("login") if status == 200 and isinstance(data, dict) else None
         return self._login
 
-
 def resolve_token() -> str:
     for var in ("GH_TOKEN", "GITHUB_TOKEN"):
         if os.environ.get(var):
@@ -2046,20 +1898,16 @@ def resolve_token() -> str:
         return res.stdout.strip()
     raise ToolError("No GitHub token: set GH_TOKEN/GITHUB_TOKEN, use --token-command, or run `gh auth login`.")
 
-
 def q(s: str) -> str:
     return urllib.parse.quote(s, safe="")
 
-
 _REPO_KEYS = ("name", "full_name", "default_branch", "archived", "disabled", "fork", "html_url")
-
 
 def _slim(r: dict) -> dict:
     """Keep only what the run needs: full repo objects are ~5 KB each."""
     out = {k: r.get(k) for k in _REPO_KEYS}
     out["owner"] = {"login": (r.get("owner") or {}).get("login")}
     return out
-
 
 def list_targets(gh: GitHub, targets: list[str], excludes: list[str], include_forks: bool,
                  login: str | None = None) -> tuple[list[dict], list[str]]:
@@ -2101,7 +1949,6 @@ def list_targets(gh: GitHub, targets: list[str], excludes: list[str], include_fo
             repos[full.lower()] = _slim(r)
     return sorted(repos.values(), key=lambda r: r["full_name"].lower()), missing
 
-
 def read_file(gh: GitHub, full: str, path: str, ref: str) -> tuple[str, str] | None:
     data = gh.get(f"/repos/{full}/contents/{urllib.parse.quote(path)}?ref={q(ref)}", allow404=True)
     if not data or data.get("type") != "file":
@@ -2112,11 +1959,9 @@ def read_file(gh: GitHub, full: str, path: str, ref: str) -> tuple[str, str] | N
     except UnicodeDecodeError:
         return None
 
-
 def branch_sha(gh: GitHub, full: str, branch: str) -> str | None:
     data = gh.get(f"/repos/{full}/git/ref/heads/{urllib.parse.quote(branch)}", allow404=True)
     return data["object"]["sha"] if isinstance(data, dict) and data.get("object") else None
-
 
 WORKFLOW_DIR = ".github/workflows"
 SYMLINK_MODE = 0o120000
@@ -2136,10 +1981,8 @@ fragment workflows on Tree {
 }
 """
 
-
 def git_blob_sha(data: bytes) -> str:
-    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()  # git object id
-
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
 
 @dataclass
 class Snapshot:
@@ -2147,8 +1990,7 @@ class Snapshot:
     languages: dict = field(default_factory=dict)
     default_sha: str | None = None
     branch_sha: str | None = None
-    workflows: dict = field(default_factory=dict)   # ref -> {path: (text, blob sha)}, None if no directory
-
+    workflows: dict = field(default_factory=dict)
 
 def fetch_snapshot(gh: GitHub, full: str, default: str, branch: str, files: bool = True) -> Snapshot | None:
     """Languages, branch heads and every workflow file on both refs, or None (use REST)."""
@@ -2184,7 +2026,6 @@ def fetch_snapshot(gh: GitHub, full: str, default: str, branch: str, files: bool
                 continue
             path, obj = f"{WORKFLOW_DIR}/{nm}", e.get("object") or {}
             text = obj.get("text")
-            # Only use text that hashes to the blob id; anything else is read byte-exact over REST.
             if isinstance(text, str) and not obj.get("isTruncated") and not obj.get("isBinary") and \
                     git_blob_sha(text.encode("utf-8")) == obj.get("oid"):
                 got[path] = (text, obj["oid"])
@@ -2194,7 +2035,6 @@ def fetch_snapshot(gh: GitHub, full: str, default: str, branch: str, files: bool
                     got[path] = exact
         snap.workflows[ref] = got
     return snap
-
 
 def pin_actions(gh: GitHub) -> dict:
     """Resolve the action tags to commit SHAs on github.com; anonymously on GHES, so its token stays there."""
@@ -2209,17 +2049,11 @@ def pin_actions(gh: GitHub) -> dict:
         pinned[key] = f"{repo}@{data['sha']} # {tag}"
     return pinned
 
-
-# --------------------------------------------------------------------------- #
-# Pre-checks
-# --------------------------------------------------------------------------- #
-
 @dataclass
 class Check:
-    level: str   # PASS | WARN | FAIL | INFO
+    level: str
     name: str
     detail: str
-
 
 def check_secrets(gh: GitHub, full: str, plan: Plan) -> tuple[list[Check], list[str]]:
     needed = list(SECRET_API) + ([SECRET_SCA] if plan.sca else [])
@@ -2230,9 +2064,9 @@ def check_secrets(gh: GitHub, full: str, plan: Plan) -> tuple[list[Check], list[
             names |= {s["name"] for s in gh.paginate(path, key="secrets")}
             readable = True
         except GitHubError as exc:
-            if exc.status == 403:  # both endpoints need the same permission
+            if exc.status == 403:
                 break
-            if exc.status not in (404, 422):  # 422: user-owned repo (no org secrets)
+            if exc.status not in (404, 422):
                 raise
         if set(needed) <= names:
             break
@@ -2246,7 +2080,6 @@ def check_secrets(gh: GitHub, full: str, plan: Plan) -> tuple[list[Check], list[
     if SECRET_SCA in missing:
         todo += f" SCA agent token: {DOCS['sca_agent']}"
     return [Check("WARN", "secrets", f"missing {', '.join(missing)}")], [todo]
-
 
 def check_actions_policy(gh: GitHub, full: str) -> list[Check]:
     try:
@@ -2273,11 +2106,6 @@ def check_actions_policy(gh: GitHub, full: str) -> list[Check]:
         return [Check("PASS", "actions policy", "veracode/* and actions/* allowed")]
     return [Check("WARN", "actions policy", "selected actions only and veracode/* is not listed; "
                   "allow veracode/* (or the four Veracode actions)")]
-
-
-# --------------------------------------------------------------------------- #
-# Commit message
-# --------------------------------------------------------------------------- #
 
 def commit_message(plan: Plan, removing: bool = False) -> str:
     if removing:
@@ -2306,11 +2134,6 @@ def commit_message(plan: Plan, removing: bool = False) -> str:
     lines += ["", f"Docs: {DOCS['tool']}#readme"]
     return "\n".join(lines) + "\n"
 
-
-# --------------------------------------------------------------------------- #
-# Runners
-# --------------------------------------------------------------------------- #
-
 @dataclass
 class Result:
     repo: str
@@ -2327,7 +2150,6 @@ class Result:
     url: str = ""
     api_calls: int = 0
     seconds: float = 0.0
-
 
 def choose_workflow(files: dict[str, str], det: Detection, cfg: dict, removing: bool = False,
                     force: bool = False) -> tuple[Workflow, list[str]]:
@@ -2357,7 +2179,6 @@ def choose_workflow(files: dict[str, str], det: Detection, cfg: dict, removing: 
     cands = [w for w in parsed if w.triggers() & {"push", "pull_request"}]
     if not cands:
         raise Skip("no workflow triggered by push or pull_request")
-    # Reusable workflows only get the secrets their callers pass; scans belong in the callers.
     reusable = [w for w in cands if "workflow_call" in w.triggers()]
     cands = [w for w in cands if "workflow_call" not in w.triggers()]
     if not cands:
@@ -2387,16 +2208,13 @@ def choose_workflow(files: dict[str, str], det: Detection, cfg: dict, removing: 
                      "set `workflow` to change it")
     return cands[0], notes
 
-
 COMMIT_PREFIXES = ("Add Veracode scans to ", "Remove Veracode scans from ")
 TERMINAL = ("committed", "removed", "up_to_date", "would_change", "detected")
 _BAD_REF = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|//|^/|/$|^\.|\.$|\.lock$|^@$")
 
-
 def valid_branch(name: str) -> bool:
     return bool(name) and not _BAD_REF.search(name) and not any(
         part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
-
 
 def foreign_commits(gh: GitHub, full: str, default: str, branch: str) -> int:
     """Commits on `branch` (ahead of default) that this tool did not make."""
@@ -2404,7 +2222,6 @@ def foreign_commits(gh: GitHub, full: str, default: str, branch: str) -> int:
     commits = data.get("commits") or []
     return sum(1 for c in commits
                if not str(c.get("commit", {}).get("message", "")).startswith(COMMIT_PREFIXES))
-
 
 def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Result:
     full = repo["full_name"]
@@ -2420,15 +2237,13 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
     if branch == default:
         res.detail = f"branch {branch!r} is the default branch; choose another branch"
         return res
-    # One GraphQL query: languages, branch heads and every workflow file on both refs. None: REST below.
     snap = fetch_snapshot(gh, full, default, branch, files=not args.detect_only)
     if args.detect_only:
         on_branch = None
     else:
         on_branch = snap.branch_sha if snap else branch_sha(gh, full, branch)
-    ref = branch if on_branch else default  # workflow source: keeps edits made on the branch
+    ref = branch if on_branch else default
 
-    # Detection always reads the default branch: it holds the current code.
     status, tree = gh.request("GET", f"/repos/{full}/git/trees/{q(default)}?recursive=1", allow=(404, 409))
     if status in (404, 409) or not isinstance(tree, dict):
         res.detail = "empty repository"
@@ -2490,7 +2305,6 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
         res.workflow = wf.path
         old = base = wf.text
         if on_branch and not args.remove:
-            # The branch copy must match the default branch outside the managed blocks.
             on_default = (snap.workflows.get(default) or {}).get(wf.path) if snap \
                 else read_file(gh, full, wf.path, default)
             if on_default is None:
@@ -2545,7 +2359,6 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
             return res
         status, _ = gh.request("POST", f"/repos/{full}/git/refs",
                                {"ref": f"refs/heads/{branch}", "sha": base_sha}, allow=(422,))
-        # 422 after a retried request whose first attempt succeeded: the branch is ours if it sits at base_sha.
         if status == 422 and branch_sha(gh, full, branch) != base_sha:
             res.outcome, res.detail = "failed", f"branch {branch} appeared during the run; re-run this repo"
             return res
@@ -2555,7 +2368,6 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
                               allow=(409,))
     verified = False
     if status == 409:
-        # A retried PUT whose first attempt succeeded also lands here: check what the branch holds now.
         now = read_file(gh, full, wf.path, branch)
         if not now or now[0] != new:
             res.outcome, res.detail = "failed", f"{wf.path} changed on {branch} during the run; re-run this repo"
@@ -2567,20 +2379,16 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
         ((data or {}).get("commit") or {}).get("sha", "")[:12]
     return res
 
-
 REPORT_FIELDS = ["repo", "outcome", "workflow", "sast", "sca", "iac", "detail", "todos", "branch_url",
                  "sast_reason", "sca_reason", "iac_reason", "runner_reason", "notes", "mode", "api_calls", "seconds"]
-# Outcomes that count as done when resuming, per run mode.
 DONE = {"detect": {"detected"}, "dry-run": {"would_change", "up_to_date"}, "write": {"committed", "up_to_date"},
         "remove-dry-run": {"would_change", "up_to_date"}, "remove": {"removed", "up_to_date"}}
-
 
 def run_mode(args) -> str:
     if args.detect_only:
         return "detect"
     return ("remove" if args.remove else "write" if not args.dry_run else "dry-run") \
         if not (args.remove and args.dry_run) else "remove-dry-run"
-
 
 class Report:
     """CSV written row by row (flushed and fsynced), so an interrupted run keeps its results."""
@@ -2593,7 +2401,7 @@ class Report:
         exists = os.path.exists(path) and os.path.getsize(path) > 0
         fields = REPORT_FIELDS
         if resume and exists:
-            with open(path, "rb+") as fh:  # drop a row cut off by a crash mid-write
+            with open(path, "rb+") as fh:
                 data = fh.read()
                 if not data.endswith(b"\n"):
                     fh.truncate(data.rfind(b"\n") + 1)
@@ -2652,11 +2460,9 @@ class Report:
             self.fh.close()
             print(f"Report: {self.path}")
 
-
 def _fmt_secs(s: float) -> str:
     s = int(s)
     return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
-
 
 def print_api_summary(gh: GitHub, repos: int, elapsed: float) -> None:
     st = gh.stats
@@ -2670,14 +2476,12 @@ def print_api_summary(gh: GitHub, repos: int, elapsed: float) -> None:
         reset = min(b[1] for b in gh.budget.values())
         print(f"API budget left: {', '.join(left)} (resets {time.strftime('%H:%M', time.localtime(reset))})")
 
-
 def run_targets(args, cli_cfg: dict) -> int:
     base_cfg, overrides = load_config(args.config)
     token = run_token_command(args.token_command) if args.token_command else resolve_token()
     gh = GitHub(token, os.environ.get("GITHUB_API_URL", PUBLIC_API), token_command=args.token_command,
                 writes_per_hour=args.writes_per_hour, debug=args.debug)
     started = time.monotonic()
-    # /rate_limit: checks the token without using budget, and works for GitHub App tokens (unlike /user).
     try:
         status, _ = gh.request("GET", "/rate_limit", allow=(404,))
     except GitHubError as exc:
@@ -2730,7 +2534,7 @@ def run_targets(args, cli_cfg: dict) -> int:
                     stopped = "GitHub rejected the token (expired or revoked); re-run with --resume"
                     break
                 res = Result(repo["full_name"], "failed", detail=str(exc))
-            except Exception as exc:  # one broken repo must not stop an org-wide run
+            except Exception as exc:
                 res = Result(repo["full_name"], "failed", detail=f"internal error: {type(exc).__name__}: {exc}")
                 if args.debug:
                     import traceback
@@ -2744,8 +2548,6 @@ def run_targets(args, cli_cfg: dict) -> int:
                 if args.limit and changed >= args.limit:
                     stopped = f"--limit {args.limit} reached; re-run with --resume to continue"
                     break
-            # The same permission error everywhere means the token, not the repos: stop instead of
-            # spending the budget on every remaining repo.
             if res.outcome == "failed" and res.detail.startswith("HTTP 403"):
                 same_403 = same_403 + 1 if res.detail == last_403 else 1
                 last_403 = res.detail
@@ -2753,7 +2555,7 @@ def run_targets(args, cli_cfg: dict) -> int:
                     stopped = f"the same error on 10 repositories in a row ({res.detail}); fix the token, " \
                               "then re-run with --resume"
                     break
-            elif res.outcome in TERMINAL:  # skipped repos neither break nor extend the streak
+            elif res.outcome in TERMINAL:
                 same_403, last_403 = 0, ""
     except KeyboardInterrupt:
         stopped = "interrupted; re-run with --resume to continue"
@@ -2767,7 +2569,6 @@ def run_targets(args, cli_cfg: dict) -> int:
         if "interrupted" in stopped:
             return 130
     return 0 if all_done else 1
-
 
 def run_file(args, cli_cfg: dict) -> int:
     base_cfg, overrides = load_config(args.config)
@@ -2827,7 +2628,6 @@ def run_file(args, cli_cfg: dict) -> int:
         print("\nCommit message:\n" + commit_message(plan))
     return 0
 
-
 def _repo_root(path: Path) -> Path:
     p = path.resolve().parent
     for cand in (p, *p.parents):
@@ -2837,7 +2637,6 @@ def _repo_root(path: Path) -> Path:
             return cand.parent
     return Path.cwd()
 
-
 def print_decisions(dec: dict, indent: str = "   ") -> None:
     for key, label in (("sast", "SAST"), ("sca", "SCA"), ("iac", "IaC")):
         on, why = dec[key]
@@ -2845,7 +2644,6 @@ def print_decisions(dec: dict, indent: str = "   ") -> None:
     runner, why = dec["runner"]
     if runner:
         print(f"{indent}SCA runner: {runner} ({why})")
-
 
 def print_result(res: Result, dry: bool, quiet: bool = False, prefix: str = "") -> None:
     if quiet:
@@ -2863,14 +2661,8 @@ def print_result(res: Result, dry: bool, quiet: bool = False, prefix: str = "") 
     if res.url:
         print(f"   branch: {res.url}")
 
-
 def print_summary(counts: Counter) -> None:
     print("\nSummary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
-
-
-# --------------------------------------------------------------------------- #
-# CLI
-# --------------------------------------------------------------------------- #
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -2931,7 +2723,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     return p
 
-
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.target:
@@ -2959,7 +2750,6 @@ def main(argv: list[str] | None = None) -> int:
         "strict": args.strict,
         "sca_blocking": args.sca_blocking, "iac_blocking": args.iac_blocking,
     }
-    # Any scan flag selects exactly the given scans.
     if args.pipeline or args.policy:
         cli_cfg.update({s: bool(getattr(args, s)) for s in SAST_SCANS})
     try:
@@ -2973,7 +2763,6 @@ def main(argv: list[str] | None = None) -> int:
     except GitHubError as exc:
         print(f"error: GitHub API {exc}", file=sys.stderr)
         return 3
-
 
 if __name__ == "__main__":
     sys.exit(main())
