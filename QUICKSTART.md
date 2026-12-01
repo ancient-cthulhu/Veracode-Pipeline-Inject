@@ -200,6 +200,7 @@ Command-line flags override the config.
 | `FAIL actions policy: only local actions allowed` | Allow `actions/*` and `veracode/*` in **Settings > Actions > General** |
 | SAST `off` with a TODO about a build | Add the build to the workflow, or pass `--build-job` and `--artifact-path` |
 | Packaging warning `No scannable build output found` | Fix `path:` in **Upload build output for Veracode** on the branch |
+| Pipeline Scan fails with `Provided secure credentials are invalid` | Fix the `VERACODE_API_ID`/`VERACODE_API_KEY` secrets. SCA and IaC are non-blocking, so check their logs for the same error. |
 | Run is slow or pauses | Normal. The tool waits to stay within GitHub's rate limits. |
 
 All messages: [README troubleshooting](README.md#troubleshooting).
