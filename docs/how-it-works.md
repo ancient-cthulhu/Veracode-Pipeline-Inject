@@ -57,7 +57,8 @@ Detection runs first, on the default branch, before any workflow is read. `--det
 - Passing `--pipeline` or `--policy` on the command line selects exactly those; the other is off. With none of them, the config (or the defaults) applies.
 - Pipeline Scan doesn't support Dart, Perl, PL/SQL, T-SQL, Classic ASP, RPG or VB6. When the scan only covers those, the Pipeline Scan job is left out (with `--pipeline` alone, SAST is off).
 - `veracode-prepare` only runs on events where at least one selected SAST scan runs.
-- Fork PRs are skipped by every job, because they don't receive secrets.
+- Fork PRs are skipped by every job, because they don't receive secrets. `pull_request_target` runs are skipped too: they would run fork code with secrets.
+- A TODO is added when `on.push` filters exclude the default branch (no Policy Scan or merge SCA). Notes are added when `on.pull_request` excludes PRs into it, and for `paths` filters.
 - The policy upload submits the scan and returns; results appear in the Veracode Platform.
 
 ## 2. Choosing the workflow
@@ -105,7 +106,7 @@ Binary and source scans are combined (`binary+source`) when the repo also has a 
 | Each `.jar`, `.war`, `.ear`, `.apk`, `.aab`, `.ipa`, `.zip` | One unit each (renamed `-1`, `-2` on name clashes) |
 | Each `.xcarchive` folder | One zip with the archive folder at its root |
 | `.i`/`.ii` files and `veracode.json` | One `veracode-cpp-preprocessed.zip`, keeping the folder layout |
-| `.dll`, `.exe`, `.pdb`, `.so`, `.dylib` and their siblings | One `veracode-binaries.zip`, keeping the folder layout |
+| `.dll`, `.exe`, `.pdb`, `.so`, `.dylib`, ELF/Mach-O executables, and their siblings | One `veracode-binaries.zip`, keeping the folder layout. A .NET apphost (native launcher next to `<name>.dll`) is left out. |
 | Source mode | One `veracode-source.zip` from `git archive HEAD`, without Go and (when other languages are present) Classic ASP files |
 | Go | One `veracode-go-<module>.zip`: the shallowest module, with other modules removed and `go mod vendor` run |
 
@@ -122,6 +123,7 @@ Pipeline Scan runs once per unit (matrix). Upload and Scan uploads them all as o
 | `.xcarchive` without dSYMs | Archive a Debug build with `dwarf-with-dsym` and run gen-ir ([Apple packaging](https://docs.veracode.com/r/compilation_apple_platforms)) |
 | `.i`/`.ii` files without `veracode.json` | Add `veracode.json` ([preprocessed source](https://docs.veracode.com/r/C_Cplus_preprocessed_source_packaging)) |
 | `replace` directives in `go.mod`, `go mod vendor` failed, or Go missing on the runner | Remove the directives. On a self-hosted `--runner`, install Go (GitHub-hosted Ubuntu runners have it) ([Go packaging](https://docs.veracode.com/r/compilation_go)) |
+| Linux executable or `.so` without debug info | Build with `-g`, don't strip ([Linux packaging](https://docs.veracode.com/r/compilation_nix)) |
 | A unit larger than 2 GB | Split it ([upload limits](https://docs.veracode.com/r/c_static_overview)) |
 
 ## 5. Managed blocks

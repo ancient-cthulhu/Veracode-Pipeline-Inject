@@ -40,7 +40,7 @@ TOOL = "veracode-pipeline-inject"
 
 # Pinned actions. --pin-sha resolves the tags to commit SHAs at run time.
 ACTIONS = {
-    "checkout": "actions/checkout@v6",
+    "checkout": "actions/checkout@v7",
     "upload": "actions/upload-artifact@v7",
     "download": "actions/download-artifact@v8",
     "pipeline": "veracode/Veracode-pipeline-scan-action@v1.0.25",
@@ -63,6 +63,8 @@ DOCS = {
     "cpp": "https://docs.veracode.com/r/C_Cplus_preprocessed_source_packaging",
     "go": "https://docs.veracode.com/r/compilation_go",
     "asp": "https://docs.veracode.com/r/compilation_ASPclassic",
+    "titanium": "https://docs.veracode.com/r/compilation_titan",
+    "cordova": "https://docs.veracode.com/r/compilation_phonegap",
     "creds": "https://docs.veracode.com/r/c_api_credentials3",
     "sca_agent": "https://docs.veracode.com/r/Manage_agents_and_scans",
     "tool": "https://github.com/ancient-cthulhu/Veracode-Pipeline-Inject",
@@ -465,6 +467,7 @@ class Detection:
     runner_reason: str = ""
     source_projects: list = field(default_factory=list)
     go_modules: list = field(default_factory=list)   # dirs holding go.mod ("" = repo root)
+    mobile_js: str = ""        # Titanium/Cordova: Veracode scans the compiled APK/IPA, not the JS
     truncated: bool = False
 
     @property
@@ -564,6 +567,10 @@ def detect(paths: list[str], linguist: dict | None = None, truncated: bool = Fal
     c_ok = any(b.endswith((".c", ".cpp", ".cc", ".cxx")) or b in ("makefile", "gnumakefile", "cmakelists.txt")
                for b in bases)
     vb6_ok = any(b.endswith((".vbp", ".vbg")) for b in bases)
+    if "tiapp.xml" in bases:
+        det.mobile_js = "Titanium"
+    elif "config.xml" in bases and any(lp == "www/index.html" or lp.endswith("/www/index.html") for _, lp, _ in entries):
+        det.mobile_js = "Cordova"
     plsql_ok = any(b.endswith(PLSQL_PACKAGES) for b in bases)
     ext_bytes: dict[str, int] = {}
     unknown = set()
@@ -864,6 +871,8 @@ class Workflow:
 
 
 def parse_workflow(path: str, text: str) -> Workflow:
+    if re.search(r"\r(?!\n)", text):
+        raise ToolError(f"{path}: has a bare carriage return (CR without LF); convert its line endings to LF or CRLF")
     try:
         data = load_yaml(text)
         root = compose_yaml(text)
@@ -871,7 +880,32 @@ def parse_workflow(path: str, text: str) -> Workflow:
         raise ToolError(f"{path}: invalid YAML ({str(exc).splitlines()[0]})") from None
     if not isinstance(data, dict) or not isinstance(data.get("jobs"), dict):
         raise ToolError(f"{path}: no jobs mapping")
+    dup = _duplicate_key(root)
+    if dup:
+        raise ToolError(f"{path}: duplicate key {dup[0]!r} on line {dup[1]} (GitHub rejects this workflow)")
     return Workflow(path, text, data, root)
+
+
+def _duplicate_key(node, depth: int = 0):
+    """(key, line) of the first duplicate mapping key; PyYAML keeps the last one silently, GitHub fails."""
+    if depth > 200 or node is None:
+        return None
+    if isinstance(node, yaml.MappingNode):
+        seen = set()
+        for k, v in node.value:
+            if isinstance(k, yaml.ScalarNode) and k.tag != "tag:yaml.org,2002:merge" and k.value != "<<":
+                if k.value in seen:
+                    return k.value, k.start_mark.line + 1
+                seen.add(k.value)
+            hit = _duplicate_key(v, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(node, yaml.SequenceNode):
+        for v in node.value:
+            hit = _duplicate_key(v, depth + 1)
+            if hit:
+                return hit
+    return None
 
 
 def step_label(step: dict, index: int) -> str:
@@ -1059,30 +1093,34 @@ def _gh_glob(name: str, pattern: str) -> bool:
     return re.fullmatch(rx, name) is not None
 
 
-def push_runs_on(wf: Workflow, branch: str) -> bool:
-    """True when a push to `branch` triggers the workflow."""
+def event_runs_on(wf: Workflow, event: str, branch: str) -> bool:
+    """True when `event` on `branch` triggers the workflow (push: pushed branch; pull_request: base branch)."""
     on = wf.data.get("on")
     if isinstance(on, str):
-        return on == "push"
+        return on == event
     if isinstance(on, list):
-        return "push" in on
-    if not isinstance(on, dict) or "push" not in on:
+        return event in on
+    if not isinstance(on, dict) or event not in on:
         return False
-    push = on.get("push")
-    if not isinstance(push, dict):
+    spec = on.get(event)
+    if not isinstance(spec, dict):
         return True
-    if "branches" in push:
+    if "branches" in spec:
         hit = False
-        for p in push.get("branches") or []:
+        for p in spec.get("branches") or []:
             p = str(p)
             if p.startswith("!"):
                 hit = hit and not _gh_glob(branch, p[1:])
             elif _gh_glob(branch, p):
                 hit = True
         return hit
-    if "branches-ignore" in push:
-        return not any(_gh_glob(branch, str(p)) for p in push.get("branches-ignore") or [])
-    return "tags" not in push and "tags-ignore" not in push
+    if "branches-ignore" in spec:
+        return not any(_gh_glob(branch, str(p)) for p in spec.get("branches-ignore") or [])
+    return event != "push" or ("tags" not in spec and "tags-ignore" not in spec)
+
+
+def push_runs_on(wf: Workflow, branch: str) -> bool:
+    return event_runs_on(wf, "push", branch)
 
 
 def scan_decisions(det: Detection, cfg: dict) -> dict:
@@ -1131,7 +1169,8 @@ def _build_todos(wf: Workflow, build: BuildMatch, plan: Plan) -> None:
         plan.notes.append("Veracode RubyGem: config.cache_classes and config.eager_load must be false")
 
 
-def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
+def make_plan(wf: Workflow, det: Detection, cfg: dict, default_branch: str | None = None) -> Plan:
+    """default_branch: from the repo; None (local mode) checks main and master."""
     wf = parse_workflow(wf.path, strip_managed(wf.text)[0])
     plan = Plan(wf.path)
     dec = scan_decisions(det, cfg)
@@ -1152,6 +1191,23 @@ def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
             plan.notes.append("No push trigger: the policy scan on the default branch will not run")
         if "pull_request" in trig and not push_runs_on(wf, cfg["branch"]):
             plan.notes.append(f"Pushes to `{cfg['branch']}` don't trigger this workflow; open a PR from it to test")
+        defaults = [default_branch] if default_branch else ["main", "master"]
+        shown = f"`{default_branch}`" if default_branch else "main/master"
+        if "push" in trig and not any(push_runs_on(wf, b) for b in defaults):
+            plan.todos.append(f"`on.push` filters exclude the default branch ({shown}), so the policy scan and SCA "
+                              "on merges never run. Add it to `on.push.branches`.")
+        if "pull_request" in trig and not any(event_runs_on(wf, "pull_request", b) for b in defaults):
+            plan.notes.append(f"`on.pull_request` filters exclude PRs into the default branch ({shown}): no PR "
+                              "gate or SCA on them")
+        on = wf.data.get("on") if isinstance(wf.data.get("on"), dict) else {}
+        filtered = [e for e in ("push", "pull_request")
+                    if isinstance(on.get(e), dict) and {"paths", "paths-ignore"} & set(on[e])]
+        if filtered:
+            plan.notes.append(f"`paths` filters on {' and '.join(filtered)}: the scans only run when matching "
+                              "files change")
+    if "pull_request_target" in trig:
+        plan.notes.append("Veracode jobs skip pull_request_target runs (fork code with secrets); they run on "
+                          "push and pull_request")
     conc = wf.data.get("concurrency")
     if isinstance(conc, dict) and conc.get("cancel-in-progress") is True:
         plan.todos.append("Workflow-level `concurrency` cancels in-progress runs, which can cancel a "
@@ -1233,6 +1289,11 @@ def make_plan(wf: Workflow, det: Detection, cfg: dict) -> Plan:
                                   f"application profiles: {shown} ({DOCS['go']})")
         plan.source_excludes = (ASP_GLOBS if asp_alone else []) + (GO_GLOBS if plan.go_modules else [])
         plan.source_zip = bool(src - {"Go"}) or not plan.go_modules
+
+    if det.mobile_js and "source" in plan.sast_mode and not cfg.get("artifact_path"):
+        kind = "an APK" if det.mobile_js == "Titanium" else "an APK or IPA"
+        plan.todos.append(f"{det.mobile_js} app: Veracode scans it as {kind}, not as JavaScript source. Build a debug "
+                          f"package and set artifact_path ({DOCS[det.mobile_js.lower()]})")
 
     # What this scan actually covers decides Pipeline Scan vs Policy Scan only.
     included = set()
@@ -1320,10 +1381,25 @@ if any(p.suffix.lower() in PRE for p in pre):
     zip_tree(dest_for("veracode-cpp-preprocessed.zip"), pre, build)
     if not any(p.name.lower() == "veracode.json" for p in pre):
         warn("Preprocessed .i/.ii files without veracode.json. Each directory with them needs a veracode.json describing the compiler.", "C_Cplus_preprocessed_source_packaging")
-native = [p for p in files if p.suffix.lower() in NATIVE]
+def binary_kind(p):
+    try:
+        with open(p, "rb") as fh:
+            h = fh.read(18)
+    except OSError:
+        return None
+    if h[:4] == b"\x7fELF" and len(h) == 18:
+        return "elf" if int.from_bytes(h[16:18], "little" if h[5] == 1 else "big") in (2, 3) else None
+    return "macho" if h[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe") else None
+kinds = {p: binary_kind(p) for p in files if p.suffix.lower() not in NATIVE and not p.name.lower().endswith(JAVA + ARCHIVES + PRE)}
+# .NET apphost: a native launcher next to <name>.dll; the managed code is in the .dll, so leave it out.
+apphosts = {p for p, k in kinds.items() if k and (p.parent / (p.name + ".dll")).exists()}
+native = [p for p in files if p.suffix.lower() in NATIVE or (kinds.get(p) and p not in apphosts)]
+for p in native:
+    if (kinds.get(p) == "elf" or p.suffix.lower() == ".so") and p.stat().st_size < 512 * 1024 ** 2 and b".debug_info" not in p.read_bytes():
+        warn(f"{p.name} has no debug info. Build with -g (and without stripping) so findings show file and line.", "compilation_nix")
 if native:
     packaged = JAVA + ARCHIVES + PRE
-    zip_tree(dest_for("veracode-binaries.zip"), [p for p in files if not p.name.lower().endswith(packaged) and p.name.lower() != "veracode.json"], build)
+    zip_tree(dest_for("veracode-binaries.zip"), [p for p in files if not p.name.lower().endswith(packaged) and p.name.lower() != "veracode.json" and p not in apphosts], build)
     bins = [p for p in native if p.suffix.lower() in (".dll", ".exe")]
     if bins and not any(p.suffix.lower() == ".pdb" for p in native):
         warn("No .pdb files next to the .dll/.exe files. Build with debug symbols (portable PDBs) so findings show file and line.", "compilation_net")
@@ -1359,8 +1435,9 @@ for d in modules:
     with tarfile.open(fileobj=io.BytesIO(tar)) as t:
         try:
             t.extractall(stage, filter="data")
-        except TypeError:
-            t.extractall(stage)
+        except TypeError:  # Python < 3.12: plain files and dirs only, no links or escaping paths
+            t.extractall(stage, members=[m for m in t.getmembers() if (m.isreg() or m.isdir())
+                                         and not m.name.startswith(("/", "..")) and "/../" not in m.name])
     for other in others:  # one module per upload: drop nested modules
         if other != d and (not d or other.startswith(d + "/")):
             shutil.rmtree(stage / (other[len(d) + 1:] if d else other), ignore_errors=True)
@@ -1399,7 +1476,8 @@ print("Scan units:", units)
 with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
     fh.write(f"units={json.dumps(units)}\n")'''
 
-FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false"
+FORK_GUARD = ("github.event_name != 'pull_request_target' && "
+              "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)")
 # Event conditions. PRs count only when they target the default branch (except the Pipeline Scan gate).
 ON_BRANCH_PUSH = "(github.event_name == 'push' && github.ref_name != github.event.repository.default_branch)"
 ON_DEFAULT_PUSH = "(github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)"
@@ -1468,6 +1546,12 @@ def render_upload_step(plan: Plan, cfg: dict, actions: dict) -> list[str]:
     return lines
 
 
+# Job timeouts (minutes): GitHub's default is 360. Scans waiting longer fail the job, not the client's build.
+# Injected checkouts never keep the GITHUB_TOKEN in .git/config (zizmor: artipacked).
+NO_PERSIST = ["      with:", "        persist-credentials: false"]
+JOB_TIMEOUT = {"prepare": 45, "pipeline": 90, "policy": 90, "sca": 60, "iac": 30}
+
+
 def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
     runner = _yq(str(cfg["runner"]))
     out: list[str] = []
@@ -1482,11 +1566,11 @@ def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
         if ON_ANY_PR in events and ON_PR_TO_DEFAULT in events:
             events.remove(ON_PR_TO_DEFAULT)
         out += _if_block(events, FORK_GUARD)
-        out += [f"  runs-on: {runner}", *perms,
+        out += [f"  runs-on: {runner}", f"  timeout-minutes: {JOB_TIMEOUT['prepare']}", *perms,
                 "  outputs:", "    units: ${{ steps.units.outputs.units }}", "  steps:"]
         source = "source" in plan.sast_mode
         if source:
-            out += ["    - name: Checkout", f"      uses: {actions['checkout']}"]
+            out += ["    - name: Checkout", f"      uses: {actions['checkout']}", *NO_PERSIST]
         env = [f"        SOURCE_ZIP: '{'true' if source and plan.source_zip else 'false'}'"]
         if plan.source_excludes:
             env.append(f"        SOURCE_EXCLUDES: {_yq(json.dumps(plan.source_excludes))}")
@@ -1513,10 +1597,10 @@ def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
     if plan.sast_mode != "off" and "pipeline" in scans:
         policy = cfg["pr_gate_policy"] or ""
         sev = cfg["branch_fail_on_severity"] or ""
-        out += ["veracode-pipeline-scan:", "  name: Veracode Pipeline Scan (${{ matrix.unit }})",
+        out += ["veracode-pipeline-scan:", "  name: Veracode Pipeline Scan",
                 "  needs: veracode-prepare", "  if: >-", f"    {has_units} &&",
                 f"    ({ON_ANY_PR} ||", f"    {ON_BRANCH_PUSH})",
-                f"  runs-on: {runner}", *perms,
+                f"  runs-on: {runner}", f"  timeout-minutes: {JOB_TIMEOUT['pipeline']}", *perms,
                 "  strategy:", "    fail-fast: false", "    matrix:",
                 "      unit: ${{ fromJSON(needs.veracode-prepare.outputs.units) }}",
                 "  steps:", *_download_units(actions),
@@ -1527,13 +1611,13 @@ def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
                     f"        veracode_policy_name: ${{{{ github.event_name == 'pull_request' && {_q(policy)} || '' }}}}"]
         if sev:
             out.append(f"        fail_on_severity: ${{{{ github.event_name != 'pull_request' && {_q(sev)} || '' }}}}")
-        out += ["        fail_build: true", "        issue_details: true",
+        out += ["        fail_build: true", "        fail_build_error: true", "        issue_details: true",
                 "        artifact_name: ${{ matrix.unit }}"]
 
     if plan.sast_mode != "off" and "policy" in scans:
         out += ["veracode-policy-scan:", "  name: Veracode Policy Scan", "  needs: veracode-prepare",
                 "  if: >-", f"    {has_units} &&", f"    {ON_DEFAULT_PUSH}",
-                f"  runs-on: {runner}", *perms,
+                f"  runs-on: {runner}", f"  timeout-minutes: {JOB_TIMEOUT['policy']}", *perms,
                 "  # Never cancel an in-flight policy upload.",
                 "  concurrency:", "    group: veracode-policy-${{ github.repository }}",
                 "    cancel-in-progress: false",
@@ -1549,8 +1633,9 @@ def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
         sca_runner = _yq(plan.sca_runner) if plan.sca_runner else runner
         out += ["veracode-sca:", "  name: Veracode SCA",
                 *_if_block([ON_PR_TO_DEFAULT, ON_DEFAULT_PUSH], FORK_GUARD),
-                f"  runs-on: {sca_runner}", *perms, "  steps:", "    - name: Checkout",
-                f"      uses: {actions['checkout']}", "    - name: Veracode agent-based SCA"]
+                f"  runs-on: {sca_runner}", f"  timeout-minutes: {JOB_TIMEOUT['sca']}", *perms,
+                "  steps:", "    - name: Checkout",
+                f"      uses: {actions['checkout']}", *NO_PERSIST, "    - name: Veracode agent-based SCA"]
         if not cfg["sca_blocking"]:
             out.append("      continue-on-error: true")
         out += [f"      uses: {actions['sca']}", "      env:",
@@ -1561,13 +1646,16 @@ def render_jobs(plan: Plan, cfg: dict, actions: dict) -> list[str]:
             out.append("        breakBuildOnPolicyFindings: true")
     if plan.iac:
         out += ["veracode-iac:", "  name: Veracode IaC and Secrets", f"  if: {FORK_GUARD}",
-                f"  runs-on: {runner}", *perms, "  steps:", "    - name: Checkout",
-                f"      uses: {actions['checkout']}", "    - name: Veracode IaC and Secrets scan"]
+                f"  runs-on: {runner}", f"  timeout-minutes: {JOB_TIMEOUT['iac']}", *perms,
+                "  steps:", "    - name: Checkout",
+                f"      uses: {actions['checkout']}", *NO_PERSIST, "    - name: Veracode IaC and Secrets scan"]
         if not cfg["iac_blocking"]:
             out.append("      continue-on-error: true")
         out += [f"      uses: {actions['iac']}", "      with:", *_creds(),
                 "        command: scan", "        type: directory", "        source: ./",
                 "        format: table", f"        fail_build: {'true' if cfg['iac_blocking'] else 'false'}"]
+        if cfg["iac_blocking"]:  # blocking also means credential/config errors fail the job
+            out.append("        fail_build_on_error: true")
     return out
 
 
@@ -2430,7 +2518,10 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
 
     # Detection always reads the default branch: it holds the current code.
     status, tree = gh.request("GET", f"/repos/{full}/git/trees/{q(default)}?recursive=1", allow=(404, 409))
-    if status in (404, 409) or not isinstance(tree, dict):
+    if status == 404:  # deleted, renamed or access removed after it was listed
+        res.outcome, res.detail = "failed", "repository not found or no access"
+        return res
+    if status == 409 or not isinstance(tree, dict):
         res.detail = "empty repository"
         return res
     blobs = [t for t in tree.get("tree") or [] if isinstance(t, dict) and t.get("type") == "blob"]
@@ -2505,7 +2596,7 @@ def process_repo(gh: GitHub, repo: dict, cfg: dict, actions: dict, args) -> Resu
             plan = Plan(wf.path)
             new = remove(old, args.force)
         else:
-            plan = make_plan(parse_workflow(wf.path, base), det, cfg)
+            plan = make_plan(parse_workflow(wf.path, base), det, cfg, default)
             plan.notes = notes + plan.notes
             new = inject(base, plan, cfg, actions, args.force)
     except (Skip, ToolError) as exc:
@@ -2783,6 +2874,12 @@ def run_file(args, cli_cfg: dict) -> int:
     except UnicodeDecodeError:
         raise ToolError(f"{path} is not UTF-8") from None
     rel = path.as_posix()
+    root = Path(args.source_dir) if args.source_dir else _repo_root(path)
+    if root:
+        try:  # repo-relative in plans and the commit message, like repo mode
+            rel = path.resolve().relative_to(Path(root).resolve()).as_posix()
+        except ValueError:
+            pass
     if args.remove:
         plan, new = Plan(rel), remove(old, args.force)
     else:

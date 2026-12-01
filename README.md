@@ -46,9 +46,9 @@ When a repo only has Policy Scan languages, only the Policy Scan is added. Not s
 | Dart/Flutter | Counts only for a Flutter app with `android/` or `ios/`. Finds `flutter build apk/ipa`. | Build with `--debug`. App bundles (`.aab`) aren't accepted ([Flutter packaging](https://docs.veracode.com/r/Dart_and_Flutter_Application_Packaging)). |
 | Ruby | Counts only for Rails (`config/application.rb`). Finds `veracode prepare` and uploads `tmp/veracode-*.zip`. | Add the [Veracode RubyGem](https://docs.veracode.com/r/compilation_ruby) step in a job where the app can boot, with `config.cache_classes` and `config.eager_load` set to `false`. |
 | Go | Packages one module (the shallowest `go.mod`) with `go mod vendor`, and leaves Go out of the shared source zip. | Scan the other modules (listed in the TODO) in their own application profiles. Remove `replace` directives. One upload should build one executable ([Go packaging](https://docs.veracode.com/r/compilation_go)). |
-| C, C++ | Needs a make/CMake/Ninja/vcxproj build. No default output path. | Set `artifact_path` to binaries built with debug symbols, or to `.i`/`.ii` files plus `veracode.json` ([preprocessed source](https://docs.veracode.com/r/C_Cplus_preprocessed_source_packaging)). |
+| C, C++ | Needs a make/CMake/Ninja/vcxproj build. No default output path. Linux and macOS executables without an extension are recognised by their header, and the .NET apphost launcher is left out. | Set `artifact_path` to binaries built with debug symbols, or to `.i`/`.ii` files plus `veracode.json` ([preprocessed source](https://docs.veracode.com/r/C_Cplus_preprocessed_source_packaging)). |
 | Xamarin, .NET MAUI | Treated as .NET: uploads the build's DLL/EXE/PDB. | Build Debug and scan one target platform per profile. MAUI expects a flat zip of DLL and PDB files: set `artifact_path` to one platform's output ([MAUI](https://docs.veracode.com/r/NET_MAUI_Application_Packaging), [Xamarin](https://docs.veracode.com/r/compilation_xamarin)). |
-| Cordova/PhoneGap | Scanned as JavaScript source. | Veracode expects the compiled APK or IPA: build it with `--debug` and set `artifact_path` ([Cordova](https://docs.veracode.com/r/compilation_phonegap)). |
+| Cordova/PhoneGap, Titanium | Detected (`config.xml` + `www/`, `tiapp.xml`); a TODO is added. | Veracode expects the compiled APK (Titanium: APK only) or IPA: build it with `--debug` and set `artifact_path` ([Cordova](https://docs.veracode.com/r/compilation_phonegap), [Titanium](https://docs.veracode.com/r/compilation_titan)). |
 | ColdFusion | Detected; no build is inferred. | Compile with `cfcompile -deploy`, package a WAR, and set `artifact_path` ([ColdFusion](https://docs.veracode.com/r/compilation_CF)). |
 | Classic ASP | Scanned alone. With other languages in the repo, it's left out of the shared upload and a TODO is added. | Scan it in its own application profile. Veracode advises against uploading it with other languages or DLL/EXE files. |
 | PL/SQL, T-SQL, VB6 | Count only with `.pkb`/`.pks`/`.pck`, a `.sqlproj`, or a `.vbp`/`.vbg` project | Plain `.sql` files need `sast: on` |
@@ -59,13 +59,13 @@ When a repo only has Policy Scan languages, only the Policy Scan is added. Not s
 | Added | Runs when | Does |
 |---|---|---|
 | Step `Upload build output for Veracode` in the build job | After the build step | Uploads the build output. Skipped if the job already uploads it, and never fails the build (`if-no-files-found: warn`). |
-| Job `veracode-prepare` | After the build job, except on fork PRs | Builds the scan units: each `.jar`/`.war`/`.ear`/`.apk`/`.ipa`/`.zip`, one zip per `.xcarchive`, one zip of `.dll`/`.exe`/`.pdb` files, preprocessed C/C++, a source zip, and the Go module. Runs the packaging checks. |
+| Job `veracode-prepare` | After the build job, except on fork PRs and `pull_request_target` | Builds the scan units: each `.jar`/`.war`/`.ear`/`.apk`/`.ipa`/`.zip`, one zip per `.xcarchive`, one zip of `.dll`/`.exe`/`.pdb` files, preprocessed C/C++, a source zip, and the Go module. Runs the packaging checks. |
 | Job `veracode-pipeline-scan` (`--pipeline`, default) | Push to a non-default branch, or a pull request | One Pipeline Scan per unit. PRs gate on `pr_gate_policy`; branch pushes fail on any flaw unless `branch_fail_on_severity` is set. |
 | Job `veracode-policy-scan` (`--policy`, default) | Push to the default branch | Upload and Scan of all units into the application profile `VERACODE_APP_NAME` (or `org/repo`). Never cancelled once started. |
 | Job `veracode-sca` | PRs into the default branch, and pushes to it | Agent-based SCA. Non-blocking unless `sca_blocking`. Runs on `windows_runner` for Windows-only .NET/C++ builds. |
-| Job `veracode-iac` | Every run, except fork PRs | IaC and secrets scan of the checkout. Non-blocking unless `iac_blocking`. |
+| Job `veracode-iac` | Every run, except fork PRs and `pull_request_target` | IaC and secrets scan of the checkout. Non-blocking unless `iac_blocking`. |
 
-Only the jobs that apply are added. The reason for each decision is printed, written to the report and included in the commit message ([rules](docs/how-it-works.md#1-which-scans-apply)).
+Every added job has `permissions: contents: read` and a `timeout-minutes` (30 to 90). Checkouts don't keep the token (`persist-credentials: false`). Credential or configuration errors fail the Pipeline Scan job instead of passing silently. Only the jobs that apply are added. The reason for each decision is printed, written to the report and included in the commit message ([rules](docs/how-it-works.md#1-which-scans-apply)).
 
 ### Secrets
 
@@ -76,7 +76,7 @@ Only the jobs that apply are added. The reason for each decision is printed, wri
 | `SRCCLR_API_TOKEN` | For SCA | [SCA agent token](https://docs.veracode.com/r/Manage_agents_and_scans) |
 | `VERACODE_APP_NAME` | No | Application profile name. Defaults to `org/repo`. |
 
-Repository or organization secrets both work. Fork PRs don't receive secrets, so the Veracode jobs skip them.
+Repository or organization secrets both work. Fork PRs don't receive secrets, so the Veracode jobs skip them; they also skip `pull_request_target`, which would run fork code with secrets.
 
 ### After the branch is created
 
@@ -186,6 +186,7 @@ The diff for GitHub's Maven starter workflow (excerpt):
 | `--token-command` | | Command that prints a GitHub token. Run at the start and again when the token expires. |
 | `--writes-per-hour` | 500 | Content-creating requests per hour. Lower it when other automation shares the account. |
 | `--quiet` | off | One line per repository |
+| `--version` | | Print the version and exit |
 | `--debug` | off | Log every API request (never the token) and print tracebacks for internal errors |
 | `--source-dir`, `--out` | | Local mode: repo root for detection, and output file |
 
@@ -206,6 +207,7 @@ defaults:
   sca_blocking: false
   iac_blocking: false
   retention_days: 3
+  strict: false                      # true: skip tied workflows/build jobs instead of picking the first
 repos:
   "my-org/payments-*":               # glob on org/repo; later matches win
     workflow: build.yml
@@ -250,7 +252,7 @@ Requests are serial: the hourly and content-creation limits bound a run, and par
 - The token is only sent to `GITHUB_API_URL` and is never printed, logged or written to reports.
 - Repository content is parsed with PyYAML's safe loader and never executed. Alias bombs are rejected.
 - The tool writes only to its own branch.
-- Injected jobs have `permissions: contents: read`, skip fork PRs, and pass secrets only through `with:`/`env:`.
+- Injected jobs have `permissions: contents: read` and timeouts, skip fork PRs and `pull_request_target`, keep no token in `.git/config`, and pass secrets only through `with:`/`env:`.
 
 ## Exit codes
 
@@ -290,6 +292,11 @@ Requests are serial: the hourly and content-creation limits bound a run, and par
 | Packaging warning `No scannable build output found` | The upload path matched nothing | Fix `path:` in **Upload build output for Veracode** |
 | Packaging warning `No .pdb files` | .NET built without symbols | Publish with portable PDBs ([.NET packaging](https://docs.veracode.com/r/compilation_net)) |
 | Packaging warning `go.mod uses replace directives` | Veracode can't resolve them | Remove them for the scan |
+| Pipeline Scan fails with `Provided secure credentials are invalid`, or SCA/IaC log an authentication error | Wrong or missing secrets | Fix `VERACODE_API_ID`/`VERACODE_API_KEY`/`SRCCLR_API_TOKEN`. SCA and IaC are non-blocking, so check their logs. |
+| `TODO \`on.push\` filters exclude the default branch` | The workflow never runs on merges, so no Policy Scan or merge SCA | Add the default branch to `on.push.branches` |
+| `note: \`paths\` filters ...` | Scans only run when matching files change | Expected; widen the filter if that's not enough |
+| `invalid ...: duplicate key` / `bare carriage return` | The workflow is already broken for GitHub, or has old Mac line endings | Fix the file; the tool never edits a workflow GitHub would reject |
+| Packaging warning `... has no debug info` | Native binary built without `-g` or stripped | Build with `-g` and don't strip ([Linux packaging](https://docs.veracode.com/r/compilation_nix)) |
 | `veracode-policy-scan` rejected | A previous scan for the profile is still running | Wait for it, or cancel it in the Veracode Platform |
 
 ## Files
